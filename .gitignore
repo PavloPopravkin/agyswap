@@ -1,3 +1,5 @@
 state/
 slots/
 *.log
+__pycache__/
+*.py[cod]
