@@ -35,7 +35,8 @@ cd agyswap && ./install.sh          # copies to ~/.local/bin
 `./install.sh --as-agy` additionally drops an `agy` symlink into `~/.local/bin`
 so anything calling `agy` goes through the rotation. Keep the real binary
 somewhere else in `PATH` (or point `AGYSWAP_AGY` at it) — agyswap never calls
-itself. Called as `agy`, it passes every argument to the real CLI, so
+itself, and the installer refuses to overwrite an `agy` that is not its own link.
+Called as `agy`, it passes every argument to the real CLI, so
 `agy --version` is the version of `agy`; the commands below exist only under the
 name `agyswap`.
 
@@ -95,6 +96,7 @@ Accounts are directories, not config entries:
   state/wall-cg-2     # slot2 Claude/GPT basket
   state/wall-pace-1   # slot1 spent its daily share
   state/quota.json    # last probe snapshot
+  state/readings.json # start of the last applied reading per account and basket
   state/agyswap.log   # which account served which call
 ```
 
@@ -124,6 +126,11 @@ Three details that are easy to get wrong, and are handled here:
 When stdout is a terminal, `agy` runs directly on it, so an interactive session
 works as usual. The wrapper cannot see a quota error there and leaves the wall to
 the prober: keep the cron entry.
+
+A background process that `agy` leaves behind does not hold the call: the wrapper
+returns the exit code of `agy` after 2 seconds at most, and late output still
+arrives. A `/quota` reply with an unreadable window can set a wall but not clear
+one, and a reading that is older than the last applied one is ignored.
 
 ## Tests
 
