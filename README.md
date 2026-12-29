@@ -22,7 +22,8 @@ the real `agy` binary and makes several accounts behave like one big quota:
   and a cron entry. Install it as `agy` earlier in `PATH` and every existing
   script, agent and IDE integration rotates without a single edit.
 
-Tested on Linux; it is POSIX-ish bash plus Python 3 and should work on macOS.
+Tested on Linux; it is POSIX-ish bash plus Python 3 and should work on macOS,
+where Python stands in for the missing `flock` and `date -d`.
 
 ## Install
 
@@ -34,7 +35,9 @@ cd agyswap && ./install.sh          # copies to ~/.local/bin
 `./install.sh --as-agy` additionally drops an `agy` symlink into `~/.local/bin`
 so anything calling `agy` goes through the rotation. Keep the real binary
 somewhere else in `PATH` (or point `AGYSWAP_AGY` at it) — agyswap never calls
-itself.
+itself. Called as `agy`, it passes every argument to the real CLI, so
+`agy --version` is the version of `agy`; the commands below exist only under the
+name `agyswap`.
 
 ## Quickstart
 
@@ -75,7 +78,7 @@ Keep the walls honest with cron:
 |---|---|---|
 | `AGYSWAP_DIR` | `~/.agyswap` | accounts (`slots/slotN/`) and state |
 | `AGYSWAP_AGY` | first `agy` in `PATH` that is not agyswap | real CLI binary |
-| `AGYSWAP_SLOT` | — | pin one account for this call |
+| `AGYSWAP_SLOT` | — | pin one account for this call; an error if it is walled or does not exist |
 | `AGYSWAP_NOTIFY_CMD` | — | shell command called with a message when an account is walled |
 | `AGYSWAP_DAILY_BUDGET_PCT` | `14` | weekly-quota points one account may spend per UTC day (`0` disables pacing) |
 | `AGYSWAP_WALL_PCT` | `3` | remaining % at or below which the prober walls a basket |
@@ -101,26 +104,37 @@ runs the real CLI with `HOME` pointed at that slot. Adding an account is
 
 Three details that are easy to get wrong, and are handled here:
 
-1. **Only agy's own error field may wall an account.** Matching "rate limit" or
+1. **Only agy's own error may wall an account.** Matching "rate limit" or
    "quota" anywhere in the output walls a healthy account the moment a model
-   *discusses* a rate limit — a code review did exactly that here. The wrapper
-   inspects the `"error"` field only, and treats the reactive wall as a backstop
-   behind the prober.
+   *discusses* a rate limit — a code review did exactly that here. After a
+   non-zero exit the wrapper looks at a JSON object with an `"error"` field and
+   at error lines on stderr. After exit code 0 it walls only when the whole
+   output is the error object and holds no answer. This rests on an assumption:
+   it is not known whether the real CLI exits non-zero on a quota error. If it
+   exits 0 and prints the error as plain text, only the prober sees it. The
+   reactive wall is a backstop behind the prober in any case.
 2. **Two quota baskets, two walls.** Reading only "Gemini Models" from the quota
    panel hides a full "Claude and GPT models" basket on a slot whose Gemini
    quota is spent.
 3. **A soft pace wall must be bypassable.** When every account is paced out the
    call still goes through: pacing smooths spend, it does not cap it. A hard
-   quota wall is never bypassed.
+   quota wall is never bypassed: when every account is out of quota the call is
+   refused with exit code 2 and the nearest reset time.
+
+When stdout is a terminal, `agy` runs directly on it, so an interactive session
+works as usual. The wrapper cannot see a quota error there and leaves the wall to
+the prober: keep the cron entry.
 
 ## Tests
 
 ```bash
 test/smoke.sh
+test/regressions.sh
 ```
 
-Runs rotation, walls, basket separation, the false-wall case, the prober and the
-pacing budget against a stub CLI — no account, no quota, no network.
+The first runs rotation, walls, basket separation, the false-wall case, the
+prober and the pacing budget; the second covers terminals, signals, races, reset
+times and odd replies. Both use a stub CLI — no account, no quota, no network.
 
 ## Related projects
 
