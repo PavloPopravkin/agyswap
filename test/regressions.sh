@@ -394,6 +394,153 @@ near "a clock time is read without GNU date" "$STATE/wall-2" 7260
 check "an agy symlink finds the real CLI, not itself" \
   "$(env -u AGYSWAP_AGY PATH="$T/shim:$T/stub:$T/mac" "$SWAP" which 2>/dev/null | head -n1)" "real agy: $T/stub/agy"
 
+echo "18. a background child of the CLI does not hold the call"
+fresh 1; mkdir -p "$T/tmp-bg"
+echo '( sleep 4; echo late; echo late-err >&2 ) & echo "done"; exit 7' | call
+cat > "$T/bg.py" <<'PY'
+import os, signal, subprocess, sys, time
+signal.signal(signal.SIGINT, signal.default_int_handler)
+name = sys.argv[1]
+t = os.environ["T"]
+out, err = t + "/bg-out-" + name, t + "/bg-err-" + name
+def text(path):
+    return " ".join(open(path).read().split())
+def until(seconds, test):
+    end = time.time() + seconds
+    while not test() and time.time() < end:
+        time.sleep(0.05)
+with open(out, "w") as o, open(err, "w") as e:
+    p = subprocess.Popen([os.environ["SWAP"], "hello"], stdout=o, stderr=e)
+until(5, lambda: text(out) == "done")
+limit, want = 3, 7
+if name != "none":
+    time.sleep(0.5)
+    sig = getattr(signal, "SIG" + name)
+    limit, want = 1, 128 + sig
+    p.send_signal(sig)
+try:
+    rc = p.wait(limit)
+    rc = "code-kept" if rc == want else rc
+except subprocess.TimeoutExpired:
+    rc = "hangs"
+left = len(os.listdir(os.environ["TMPDIR"]))
+p.wait()
+until(8, lambda: "late" in text(out) and "late" in text(err))
+print(rc, left, text(out), text(err))
+PY
+check "the exit code comes back, late output still arrives" "$(TMPDIR="$T/tmp-bg" python3 "$T/bg.py" none)" "code-kept 0 done late late-err"
+for sig in TERM INT HUP; do
+  check "$sig during the wait ends the wrapper at once" "$(TMPDIR="$T/tmp-bg" python3 "$T/bg.py" $sig)" "code-kept 0 done late late-err"
+done
+
+echo "19. overlapping probes that finish in reverse order"
+fresh 1
+wall wall-1 7200; wall wall-cg-1 7200
+quota old "G|5 hours|0|3600" "G|Weekly|10|432000" "C|Weekly|0|432000"
+hook slot1 <<'HOOK'
+"$PROBE" >/dev/null 2>&1
+ls "$STATE" | grep -c '^wall-' > "$T/after-newer"
+mv "$T/quota/old" "$T/quota/slot1"
+HOOK
+probe
+check "the newer reading cleared both walls" "$(tr -d ' ' < "$T/after-newer")" 0
+check "the older one puts back no wall and no pace wall" \
+  "$(exists "$STATE/wall-1") $(exists "$STATE/wall-cg-1") $(exists "$STATE/wall-pace-1")" "no no no"
+probe
+check "the next reading counts again" \
+  "$(exists "$STATE/wall-1") $(exists "$STATE/wall-cg-1") $(exists "$STATE/wall-pace-1")" "yes yes yes"
+fresh 1
+echo 'echo "{\"error\":\"quota exceeded\"}" >&2; exit 1' | call
+hook slot1 <<'HOOK'
+"$PROBE" >/dev/null 2>&1
+"$SWAP" hello >/dev/null 2>&1
+HOOK
+probe
+check "a wall from a live call after the reading began wins" "$(exists "$STATE/wall-1")" yes
+
+echo "20. an incomplete reading sets a wall but never clears one"
+fresh 1
+wall wall-1 432000; wall wall-cg-1 7200
+quota slot1 "G|5 hours|80|3600" "G|Weekly|N/A|-" "C|Weekly|80|432000"; probe
+near "healthy 5-hour window, unreadable weekly one: wall kept" "$STATE/wall-1" 432000
+check "the other, complete basket is cleared" "$(exists "$STATE/wall-cg-1")" no
+wall wall-1 432000
+printf '%s\n' '{"response":"Gemini Models\t5 hours\t80%\t-\nGemini Models\tWeekly"}' > "$T/quota/slot1"; probe
+near "a line cut short: wall kept" "$STATE/wall-1" 432000
+wall wall-1 432000
+quota slot1 "G|5 hours|0|3600" "G|Weekly|N/A|-"; probe
+near "a spent 5-hour window does not shorten the wall" "$STATE/wall-1" 432000
+rm -f "$STATE/wall-1"; probe
+near "it sets a wall when there is none" "$STATE/wall-1" 3720
+quota slot1 "G|5 hours|80|3600" "G|Weekly|80|432000"; probe
+check "a complete reading clears it" "$(exists "$STATE/wall-1")" no
+wall wall-pace-1 7200
+quota slot1 "G|5 hours|N/A|-" "G|Weekly|80|432000"; probe
+check "the pace wall is kept too" "$(exists "$STATE/wall-pace-1")" yes
+
+echo "21. a signal to the prober ends agy and its process group"
+cat > "$T/probe-sig.py" <<'PY'
+import os, signal, subprocess, sys, time
+signal.signal(signal.SIGINT, signal.default_int_handler)
+sig = getattr(signal, "SIG" + sys.argv[1])
+pids = os.environ["T"] + "/probe-pids"
+p = subprocess.Popen([os.environ["PROBE"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for _ in range(100):
+    if os.path.exists(pids) and len(open(pids).read().split()) == 2:
+        break
+    time.sleep(0.05)
+p.send_signal(sig)
+try:
+    rc = p.wait(5)
+except subprocess.TimeoutExpired:
+    rc = "timeout"
+    p.kill()
+time.sleep(0.3)
+alive = 0
+for pid in open(pids).read().split():
+    stat = subprocess.run(["ps", "-o", "stat=", "-p", pid], capture_output=True, text=True).stdout.strip()
+    if stat and not stat.startswith("Z"):
+        alive += 1
+        os.kill(int(pid), 9)
+print("128+n" if rc == 128 + sig else rc, alive)
+PY
+for sig in TERM INT HUP; do
+  fresh 1; rm -f "$T/probe-pids"
+  hook slot1 <<'HOOK'
+sleep 20 & echo "$$ $!" > "$T/probe-pids"; wait
+HOOK
+  check "$sig" "$(python3 "$T/probe-sig.py" $sig)" "128+n 0"
+done
+fresh 1
+echo 'sleep 20 & echo $! > "$T/grandchild"; wait' | hook slot1
+AGYSWAP_PROBE_TIMEOUT=1 probe; sleep 0.3
+case "$(ps -o stat= -p "$(cat "$T/grandchild")")" in ""|Z*) out=gone ;; *) out=alive ;; esac
+check "a timeout ends the whole group too" "$out" gone
+
+echo "22. a cut output is never the whole answer"
+pad=$(printf '%25000s' '')
+error_case "exit 0, long answer with a JSON error as its tail: no wall" no 0 "A good answer.$pad"'{"error":"429 rate limit"}' ''
+error_case "exit 0, the same on stderr: no wall" no 0 '' "Notes.$pad"'{"error":"429 rate limit"}'
+error_case "exit 1, long output with a JSON error line at its end: wall" yes 1 "Text.$pad"$'\n{"error":"429 rate limit"}' ''
+
+echo "23. install.sh --as-agy"
+setup() { env -u AGYSWAP_AGY AGYSWAP_DIR="$T/inst-state" HOME="$T/inst-home" PREFIX="$1" PATH="$2" bash "$ROOT/install.sh" --as-agy 2>&1; }
+mkdir -p "$T/inst-home" "$T/opt/bin"
+if [ -x /usr/local/bin/agy ] || [ -x /opt/homebrew/bin/agy ]; then
+  echo "  skip - this machine has a real agy in a fallback directory"
+else
+  out=$(setup "$T/none" /usr/bin:/bin); rc=$?
+  case "$rc $out" in "0 "*"warning: real agy binary not found"*) ok "warns when there is no real CLI" ;; *) bad "no warning (exit $rc: $out)" ;; esac
+fi
+for path in /usr/bin:/bin "$T/stub:/usr/bin:/bin"; do
+  echo "the real one" > "$T/opt/bin/agy"; chmod +x "$T/opt/bin/agy"
+  out=$(setup "$T/opt" "$path"); rc=$?
+  case "$rc $(cat "$T/opt/bin/agy") $out" in "1 the real one "*"error:"*"$T/opt/bin/agy"*) ok "refuses to overwrite a real agy outside PATH" ;; *) bad "real agy overwritten (exit $rc: $out)" ;; esac
+  rm -f "$T/opt/bin/agy"
+done
+setup "$T/opt" "$T/stub:/usr/bin:/bin" >/dev/null; out=$(setup "$T/opt" "$T/stub:/usr/bin:/bin"); rc=$?
+check "installs again over its own link" "$rc $(readlink "$T/opt/bin/agy")" "0 $T/opt/bin/agyswap"
+
 echo
 if [ "$fails" = 0 ]; then echo "all checks passed"; else echo "$fails check(s) failed"; fi
 exit $(( fails > 0 ))
