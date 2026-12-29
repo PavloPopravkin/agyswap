@@ -16,15 +16,25 @@
 set -u
 
 AGYSWAP_DIR="${AGYSWAP_DIR:-$HOME/.agyswap}"
+case "$AGYSWAP_DIR" in /*) ;; *) AGYSWAP_DIR="$PWD/$AGYSWAP_DIR" ;; esac
+# HOME changes per slot, so a wrapper called by a tool inside agy can only find
+# these slots when the directory travels in the environment.
+export AGYSWAP_DIR
 SLOTS_DIR="$AGYSWAP_DIR/slots"
 STATE_DIR="$AGYSWAP_DIR/state"
 AUTH_REL=".gemini/antigravity-cli/jetski_state.pbtxt"
 COUNTER="$STATE_DIR/rr-counter"
 LOG="$STATE_DIR/agyswap.log"
 QUOTA_CACHE="$STATE_DIR/quota.json"
-SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+# Older macOS has no `readlink -f`; python3 stands in for it.
+resolve_path() {
+  readlink -f "$1" 2>/dev/null ||
+    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null ||
+    printf '%s' "$1"
+}
+SELF="$(resolve_path "${BASH_SOURCE[0]}")"
 SELF_NAME="$(basename "$0")"
-VERSION="1.0.0"
+VERSION="1.0.1"
 
 mkdir -p "$SLOTS_DIR" "$STATE_DIR" 2>/dev/null || true
 
@@ -32,9 +42,19 @@ die() { echo "agyswap: $*" >&2; exit 2; }
 log_line() { echo "$(date -u +%FT%TZ) $*" >> "$LOG"; }
 notify() { [ -n "${AGYSWAP_NOTIFY_CMD:-}" ] && "$SHELL" -c "$AGYSWAP_NOTIFY_CMD" "agyswap" "$1" >/dev/null 2>&1 || true; }
 
+# Epoch to a UTC string: fmt_epoch <epoch> <format>. BSD date has no -d.
+fmt_epoch() {
+  date -u -d "@$1" "+$2" 2>/dev/null ||
+    python3 -c 'import sys, time; print(time.strftime(sys.argv[2], time.gmtime(int(sys.argv[1]))))' "$1" "$2"
+}
+
 # --- locate the real agy binary ----------------------------------------------
 # Explicit env wins. Otherwise walk PATH and take the first `agy` that is not
 # this wrapper, so agyswap can be installed as `agy` earlier in PATH.
+is_wrapper() {
+  local r; r=$(resolve_path "$1")
+  [ "$r" = "$SELF" ] || [ "${r##*/}" = agyswap ]
+}
 resolve_real() {
   if [ -n "${AGYSWAP_AGY:-}" ]; then printf '%s' "$AGYSWAP_AGY"; return; fi
   local d cand
@@ -42,11 +62,11 @@ resolve_real() {
   for d in "${_p[@]}"; do
     cand="$d/agy"
     [ -x "$cand" ] || continue
-    [ "$(readlink -f "$cand" 2>/dev/null)" = "$SELF" ] && continue
+    is_wrapper "$cand" && continue
     printf '%s' "$cand"; return
   done
   for cand in "$HOME/.local/bin/agy" /usr/local/bin/agy /opt/homebrew/bin/agy; do
-    [ -x "$cand" ] && [ "$(readlink -f "$cand" 2>/dev/null)" != "$SELF" ] && { printf '%s' "$cand"; return; }
+    [ -x "$cand" ] && ! is_wrapper "$cand" && { printf '%s' "$cand"; return; }
   done
   printf ''
 }
@@ -98,97 +118,173 @@ alive_count() {
 }
 
 # --- run one call under a slot, and wall that slot if it reports exhaustion ---
+CHILD=""; SIGNALLED=""; GOT=""; RUN_TMP=""
+
+on_signal() {
+  SIGNALLED=$1; GOT=1
+  [ -n "$CHILD" ] && kill -s "$1" "$CHILD" 2>/dev/null
+}
+cleanup_run() {
+  [ -n "$RUN_TMP" ] || return 0
+  rm -f "$RUN_TMP/out" "$RUN_TMP/err" "$RUN_TMP/out.fifo" "$RUN_TMP/err.fifo"
+  rmdir "$RUN_TMP" 2>/dev/null
+}
+
+run_direct() { local slot="$1"; shift; HOME="$SLOTS_DIR/slot$slot" exec "$REAL" "$@"; }
+
+# Background jobs of a script ignore SIGINT and SIGQUIT; the CLI must not.
+start_cli() { trap - TERM INT HUP QUIT; run_direct "$@"; }
+
+# Sets REPLY to the exit status of $1. A trapped signal interrupts `wait`, so
+# wait again until no signal arrived meanwhile.
+wait_for() {
+  local r; REPLY=""
+  while :; do
+    GOT=""
+    wait "$1" 2>/dev/null; r=$?
+    if [ "$r" != 127 ] || [ -z "$REPLY" ]; then REPLY=$r; fi
+    [ -n "$GOT" ] || return 0
+  done
+}
+
 run_slot() {
   local slot="$1"; shift
-  local o e rc
-  o=$(mktemp) || { HOME="$SLOTS_DIR/slot$slot" exec "$REAL" "$@"; }
-  e=$(mktemp) || { rm -f "$o"; HOME="$SLOTS_DIR/slot$slot" exec "$REAL" "$@"; }
-  HOME="$SLOTS_DIR/slot$slot" "$REAL" "$@" > >(tee "$o") 2> >(tee "$e" >&2)
-  rc=$?
-  wait
+  # An interactive session needs its terminal, so nothing may sit between it and
+  # the CLI. Its quota errors are left to the prober.
+  [ -t 1 ] && run_direct "$slot" "$@"
 
-  local txt; txt=$(tail -c 20000 "$o" 2>/dev/null; tail -c 20000 "$e" 2>/dev/null)
-  rm -f "$o" "$e"
+  trap cleanup_run EXIT
+  trap 'on_signal TERM' TERM
+  trap 'on_signal INT' INT
+  trap 'on_signal HUP' HUP
+  RUN_TMP=$(mktemp -d) || run_direct "$slot" "$@"
+  mkfifo "$RUN_TMP/out.fifo" "$RUN_TMP/err.fifo" || { cleanup_run; run_direct "$slot" "$@"; }
 
-  # Wall only on a quota marker inside agy's OWN "error" field, never anywhere in
-  # the model's answer. A code review whose text merely discusses a rate limit
-  # would otherwise wall a perfectly healthy account - that happened here once.
-  # This reactive wall is a backstop; `agyswap probe` is the accurate path.
-  local errfield until=""
-  errfield=$(printf '%s' "$txt" | grep -oE '"error"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1)
-  case "$errfield" in
-    *RESOURCE_EXHAUSTED*|*quota*|*Quota*|*'rate limit'*|*'rate-limit'*|*429*|*'usage limit'*|*'out of quota'*)
-      local when
-      when=$(printf '%s' "$txt" | grep -oiE "reset[s]?( (at|in))? +[0-9][^.,|)]{1,24}" | head -n1 | sed -E 's/^reset[s]?( (at|in))? +//')
-      if [ -n "$when" ]; then
-        until=$(date -d "$when" +%s 2>/dev/null || true)
-        if [ -n "$until" ] && [ "$until" -le "$(date +%s)" ]; then
-          until=$(date -d "tomorrow $when" +%s 2>/dev/null || true)
-        fi
-      fi
-      # Without a parseable reset, assume the 5-hour window plus a margin: short
-      # enough that a real weekly cap re-walls on the next call instead of being
-      # masked for days.
-      if [ -z "$until" ] || [ "$until" -le "$(date +%s)" ]; then until=$(( $(date +%s) + 5*3600 + 600 )); fi
-      until=$(( until + 120 ))
-      ;;
-  esac
+  # Named pipes instead of >(tee): every bash can then wait for both tees. They
+  # ignore signals to the process group so the last output still gets through.
+  local tee_out tee_err rc
+  ( trap '' TERM INT HUP; exec tee "$RUN_TMP/out" ) < "$RUN_TMP/out.fifo" & tee_out=$!
+  ( trap '' TERM INT HUP; exec tee "$RUN_TMP/err" >&2 ) < "$RUN_TMP/err.fifo" & tee_err=$!
+  # The CLI runs in the background because bash holds a trap back until a
+  # foreground command ends. Such a job gets /dev/null as stdin unless it is
+  # redirected explicitly.
+  if { : <&0; } 2>/dev/null; then
+    start_cli "$slot" "$@" <&0 > "$RUN_TMP/out.fifo" 2> "$RUN_TMP/err.fifo" & CHILD=$!
+  else
+    start_cli "$slot" "$@" </dev/null > "$RUN_TMP/out.fifo" 2> "$RUN_TMP/err.fifo" & CHILD=$!
+  fi
+  # A signal that came before CHILD was known has not been passed on yet.
+  [ -n "$SIGNALLED" ] && kill -s "$SIGNALLED" "$CHILD" 2>/dev/null
+  wait_for "$CHILD"; rc=$REPLY; CHILD=""
 
-  if [ -n "$until" ]; then
-    local wall was=0; wall=$(bucket_wall "$slot")
-    walled "$wall" && was=1
-    { echo "$until"; echo "$(date -u +%FT%TZ) slot$slot walled until $(date -d "@$until" -u +%FT%TZ)"; } > "$wall"
-    log_line "slot=$slot WALLED until $(date -d "@$until" -u +%FT%TZ) bucket=${BUCKET:-gemini}"
-    if [ "$was" = 0 ]; then
-      local alive; alive=$(alive_count)
-      if [ "$alive" -eq 0 ]; then
-        notify "all Antigravity accounts are out of quota (slot$slot until $(date -d "@$until" -u '+%d.%m %H:%M UTC'))"
-      else
-        notify "slot$slot out of quota until $(date -d "@$until" -u '+%d.%m %H:%M UTC'); live accounts: $alive"
-      fi
+  if [ -n "$SIGNALLED" ]; then
+    # A tool the CLI started may outlive it and hold the pipes open; do not let
+    # it keep a cancelled call alive.
+    local i
+    for ((i=0; i<20; i++)); do
+      kill -0 "$tee_out" 2>/dev/null || kill -0 "$tee_err" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -9 "$tee_out" "$tee_err" 2>/dev/null
+  fi
+  wait_for "$tee_out"; wait_for "$tee_err"
+  [ -n "$SIGNALLED" ] || record_wall "$slot" "$rc"
+  exit "$rc"
+}
+
+# Wall the slot when agy itself reported a spent quota. The cheap grep only
+# decides whether to look closer; the prober script owns the rules, the reset
+# time and the locked write, so both writers of wall files share one code path.
+record_wall() {
+  local slot="$1" rc="$2" res until was
+  grep -qiE 'RESOURCE_EXHAUSTED|quota|rate[ _-]?limit|usage limit|429' "$RUN_TMP/out" "$RUN_TMP/err" 2>/dev/null || return 0
+  res=$("$(dirname "$SELF")/agyswap-probe" --record-wall "$slot" "${BUCKET:-gemini}" "$rc" "$RUN_TMP/out" "$RUN_TMP/err" 2>>"$LOG")
+  [ -n "$res" ] || return 0
+  until=${res% *}; was=${res#* }
+  log_line "slot=$slot WALLED until $(fmt_epoch "$until" %FT%TZ) bucket=${BUCKET:-gemini}"
+  if [ "$was" = 0 ]; then
+    local alive when; alive=$(alive_count); when=$(fmt_epoch "$until" '%d.%m %H:%M UTC')
+    if [ "$alive" -eq 0 ]; then
+      notify "all Antigravity accounts are out of quota (slot$slot until $when)"
+    else
+      notify "slot$slot out of quota until $when; live accounts: $alive"
     fi
   fi
-  exit $rc
 }
 
 # --- pick a slot and go -------------------------------------------------------
+next_counter() {
+  if command -v flock >/dev/null 2>&1; then
+    ( flock 9; c=$(( $(cat "$COUNTER" 2>/dev/null || echo 0) + 1 )); echo $c > "$COUNTER"; echo $c ) 9>"$COUNTER.lock"
+  else
+    python3 -c '
+import fcntl, sys
+path = sys.argv[1]
+with open(path + ".lock", "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        c = int(open(path).read()) + 1
+    except (OSError, ValueError):
+        c = 1
+    with open(path, "w") as f:
+        f.write("%d\n" % c)
+print(c)' "$COUNTER"
+  fi
+}
+
+basket_name() { if [ "${BUCKET:-gemini}" = cg ]; then printf 'Claude/GPT'; else printf 'Gemini'; fi; }
+
 do_run() {
   [ -n "$REAL" ] || die "real agy binary not found - set AGYSWAP_AGY=/path/to/agy"
-  local slots; slots=$(discover_slots)
-  [ -n "$slots" ] || exec "$REAL" "$@"      # nothing set up yet: stay transparent
   detect_bucket "$@"
 
-  # A pinned slot wins when it is usable (useful for reproducing a session).
+  # A pinned slot is used or refused, never swapped for another account.
   if [ -n "${AGYSWAP_SLOT:-}" ]; then
-    local fs=${AGYSWAP_SLOT#slot}
-    if [ -f "$SLOTS_DIR/slot$fs/$AUTH_REL" ] && ! walled "$(bucket_wall "$fs")"; then
-      log_line "slot=$fs (pinned) argv=${1:-}"
-      run_slot "$fs" "$@"
-    fi
+    local fs=${AGYSWAP_SLOT#slot} fw
+    [ -f "$SLOTS_DIR/slot$fs/$AUTH_REL" ] || die "AGYSWAP_SLOT=$AGYSWAP_SLOT: no authenticated slot$fs in $SLOTS_DIR"
+    fw=$(bucket_wall "$fs")
+    walled "$fw" && die "AGYSWAP_SLOT=$AGYSWAP_SLOT: slot$fs is out of $(basket_name) quota, $(wall_state "$fw")"
+    log_line "slot=$fs (pinned) argv=${1:-}"
+    run_slot "$fs" "$@"
   fi
 
-  local ctr
-  ctr=$( ( flock 9; c=$(( $(cat "$COUNTER" 2>/dev/null || echo 0) + 1 )); echo $c > "$COUNTER"; echo $c ) 9>"$COUNTER.lock" )
-  local arr=($slots) n=${#arr[@]} pick="" i s
+  local slots; slots=$(discover_slots)
+  [ -n "$slots" ] || exec "$REAL" "$@"      # nothing set up yet: stay transparent
+
+  local ctr; ctr=$(next_counter)
+  local arr=($slots) pick="" i s
+  local n=${#arr[@]}
   for ((i=0; i<n; i++)); do
     s=${arr[$(( (ctr+i) % n ))]}
     walled "$(bucket_wall "$s")" && continue
     [ "${BUCKET:-gemini}" = gemini ] && walled "$(pace_wall "$s")" && continue
     pick=$s; break
   done
-  # Every slot is paced out or walled: still send the call rather than turning a
-  # soft budget into a refusal. Pacing smooths spend, it does not cap it.
+  # Every live slot is paced out: still send the call rather than turning a soft
+  # budget into a refusal. Pacing smooths spend, it does not cap it.
   if [ -z "$pick" ]; then
     for ((i=0; i<n; i++)); do
       s=${arr[$(( (ctr+i) % n ))]}
       walled "$(bucket_wall "$s")" && continue
       pick=$s; break
     done
-    [ -n "$pick" ] || pick=${arr[$(( ctr % n ))]}
-    log_line "slot=$pick BYPASS (no unwalled slot left)"
+    [ -n "$pick" ] || refuse_walled "${arr[@]}"
+    log_line "slot=$pick BYPASS (every live slot is paced out)"
   fi
   log_line "slot=$pick argv=${1:-}"
   run_slot "$pick" "$@"
+}
+
+# A hard quota wall is never bypassed: the call could only fail.
+refuse_walled() {
+  local s w first="" who="" u
+  for s in "$@"; do
+    w=$(bucket_wall "$s"); u=$(head -n1 "$w" 2>/dev/null)
+    case "$u" in ''|*[!0-9]*) continue ;; esac
+    if [ -z "$first" ] || [ "$u" -lt "$first" ]; then first=$u; who=$w; fi
+  done
+  log_line "REFUSED: every slot is out of $(basket_name) quota"
+  die "all accounts are out of $(basket_name) quota; nearest reset: slot${who##*-} $(wall_state "$who")"
 }
 
 # --- subcommands --------------------------------------------------------------
@@ -201,8 +297,13 @@ human_left() {
 
 wall_state() {
   local f=$1
-  if walled "$f"; then printf 'until %s (%s)' "$(date -d "@$(head -n1 "$f")" -u '+%d.%m %H:%M UTC')" "$(human_left "$(head -n1 "$f")")"
+  if walled "$f"; then printf 'until %s (%s)' "$(fmt_epoch "$(head -n1 "$f")" '%d.%m %H:%M UTC')" "$(human_left "$(head -n1 "$f")")"
   else printf 'free'; fi
+}
+
+probe_time() {
+  date -u -r "$QUOTA_CACHE" '+%F %H:%M UTC' 2>/dev/null ||
+    python3 -c 'import os, sys, time; print(time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(os.path.getmtime(sys.argv[1]))))' "$QUOTA_CACHE"
 }
 
 cmd_list() {
@@ -216,7 +317,7 @@ cmd_list() {
       "$(wall_state "$STATE_DIR/wall-cg-$s")" \
       "$(wall_state "$STATE_DIR/wall-pace-$s")"
   done
-  [ -f "$QUOTA_CACHE" ] && echo && echo "last probe: $(date -r "$QUOTA_CACHE" -u '+%F %H:%M UTC') ($QUOTA_CACHE)"
+  [ -f "$QUOTA_CACHE" ] && echo && echo "last probe: $(probe_time) ($QUOTA_CACHE)"
   return 0
 }
 
@@ -254,20 +355,23 @@ agyswap $VERSION - multi-account rotation for the Antigravity CLI
   agyswap help
 
 Install it as \`agy\` earlier in PATH and every existing script rotates untouched.
+Called as \`agy\` it passes every argument to the real CLI; the commands above
+exist only under the name \`agyswap\`.
 
 Environment
   AGYSWAP_DIR         state and slots (default ~/.agyswap)
   AGYSWAP_AGY         path to the real agy binary (default: first agy in PATH that is not agyswap)
-  AGYSWAP_SLOT        pin one slot for this call
+  AGYSWAP_SLOT        pin one slot for this call (an error if it is walled or missing)
   AGYSWAP_NOTIFY_CMD  shell command called with a message when an account is walled
   AGYSWAP_DAILY_BUDGET_PCT  weekly-quota points a slot may spend per UTC day (probe; default 14)
 EOF
 }
 
+# Installed as `agy` this is a stand-in for the real CLI: no argument is ours.
+if [ "$SELF_NAME" = agy ]; then do_run "$@"; exit; fi
+
 case "${1:-}" in
-  ""|help|-h|--help)
-      # `agy` with no args means an interactive session; only bare `agyswap` prints help.
-      if [ "$SELF_NAME" = agy ]; then do_run "$@"; else cmd_help; fi ;;
+  ""|help|-h|--help) cmd_help ;;
   list|ls|status) shift; cmd_list "$@" ;;
   login)          shift; cmd_login "$@" ;;
   unwall)         shift; cmd_unwall "$@" ;;

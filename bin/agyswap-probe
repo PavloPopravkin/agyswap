@@ -8,9 +8,18 @@ REAL reset time from the quota panel, so the account leaves the rotation cleanly
 and returns exactly when Google refills it. A recovered slot clears its own wall.
 
 Run it from cron every 10 minutes. Wall files: line 1 = reset epoch, line 2 = note.
+The mtime of a wall file is the time of the evidence behind it, so a slow reading
+cannot undo a wall that was set while it was under way.
+
+The wrapper calls `agyswap-probe --record-wall` after a call that looks like a
+quota error, so every wall is written here, under one lock.
 """
+import contextlib
+import fcntl
 import json
+import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -23,29 +32,38 @@ STATE = os.path.join(BASE, "state")
 AUTH_REL = os.path.join(".gemini", "antigravity-cli", "jetski_state.pbtxt")
 QUOTA_CACHE = os.path.join(STATE, "quota.json")
 DAILY_STATE = os.path.join(STATE, "daily.json")
+LOCK = os.path.join(STATE, "state.lock")
 
 THRESHOLD_PCT = float(os.environ.get("AGYSWAP_WALL_PCT", 3))       # wall at or below this remaining %
 DAILY_BUDGET_PCT = float(os.environ.get("AGYSWAP_DAILY_BUDGET_PCT", 14))  # weekly points per UTC day
 PROBE_TIMEOUT = int(os.environ.get("AGYSWAP_PROBE_TIMEOUT", 60))
+
+RESET_MARGIN = 120
+# Without a readable reset, assume the 5-hour window plus a margin: short enough
+# that a real weekly cap re-walls soon instead of being masked for days.
+FALLBACK_WALL = 5 * 3600 + 600 + RESET_MARGIN
+GUESS_NOTE = "(reset unknown, estimated)"
 
 
 def log(msg):
     print(f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} {msg}")
 
 
+def is_wrapper(cand):
+    """The wrapper may be installed as `agy`, also through symlinks."""
+    real = os.path.realpath(cand)
+    ours = os.path.join(os.path.dirname(os.path.realpath(__file__)), "agyswap")
+    return real == ours or os.path.basename(real) == "agyswap"
+
+
 def find_agy():
     explicit = os.environ.get("AGYSWAP_AGY")
     if explicit:
         return explicit
-    self_dir = os.path.dirname(os.path.realpath(__file__))
-    for d in os.environ.get("PATH", "").split(os.pathsep):
-        cand = os.path.join(d, "agy")
-        if os.path.isfile(cand) and os.access(cand, os.X_OK):
-            if os.path.dirname(os.path.realpath(cand)) == self_dir:
-                continue  # that is our own wrapper installed as `agy`
-            return cand
-    for cand in (os.path.join(HOME, ".local/bin/agy"), "/usr/local/bin/agy", "/opt/homebrew/bin/agy"):
-        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+    cands = [os.path.join(d, "agy") for d in os.environ.get("PATH", "").split(os.pathsep)]
+    cands += [os.path.join(HOME, ".local/bin/agy"), "/usr/local/bin/agy", "/opt/homebrew/bin/agy"]
+    for cand in cands:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK) and not is_wrapper(cand):
             return cand
     return None
 
@@ -61,7 +79,10 @@ def parse_iso(s):
 
 
 def read_quota(slot_home):
-    """Return (gemini, claude_gpt) dicts: {window: (remaining_pct, reset_epoch)}."""
+    """Return (gemini, claude_gpt) dicts: {window: (remaining_pct, reset_epoch)}.
+
+    A basket the reply does not show is empty.
+    """
     env = dict(os.environ, HOME=slot_home)
     env.pop("AGYSWAP_SLOT", None)
     try:
@@ -70,16 +91,19 @@ def read_quota(slot_home):
                              timeout=PROBE_TIMEOUT).stdout
     except Exception as e:
         log(f"  quota probe failed: {e}")
-        return None, None
+        return {}, {}
     try:
         d = json.loads(out.strip())
     except Exception:
         try:
             d = json.loads(out[out.index("{"): out.rindex("}") + 1])
         except Exception:
-            return None, None
+            return {}, {}
     gemini, cg = {}, {}
-    for line in d.get("response", "").splitlines():
+    response = d.get("response") if isinstance(d, dict) else None
+    if not isinstance(response, str):
+        return gemini, cg
+    for line in response.splitlines():
         parts = line.split("\t")
         if len(parts) < 4:
             continue
@@ -91,18 +115,57 @@ def read_quota(slot_home):
             continue
         window, pct, reset = parts[1].strip(), parts[2].strip().rstrip("%"), parts[3].strip()
         try:
-            target[window] = (float(pct), parse_iso(reset))
-        except Exception:
-            pass
-    return (gemini or None), cg
+            value = float(pct)
+        except ValueError:
+            continue
+        if math.isfinite(value):
+            target[window] = (value, parse_iso(reset))
+    return gemini, cg
 
 
-def write_wall(path, until, note):
-    with open(path, "w") as f:
-        f.write(f"{int(until)}\n{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} {note}\n")
+@contextlib.contextmanager
+def state_lock():
+    """Held around every read-change-write of a wall file or daily.json."""
+    with open(LOCK, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
 
 
-def clear_wall(path, why):
+def iso(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def write_wall(path, until, note, evidence_at):
+    """Replace the wall in one step, so no reader ever sees half a file."""
+    tmp = os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.{os.getpid()}.tmp")
+    with open(tmp, "w") as f:
+        f.write(f"{int(until)}\n{iso(time.time())} {note}\n")
+    os.utime(tmp, (evidence_at, evidence_at))
+    os.replace(tmp, path)
+
+
+def live_wall(path):
+    """Return (until, is_guess) of a wall that still stands, else None."""
+    try:
+        with open(path) as f:
+            until, note = int(f.readline()), f.readline()
+    except (OSError, ValueError):
+        return None
+    return (until, GUESS_NOTE in note) if until > time.time() else None
+
+
+def wall_time(path):
+    """Time of the evidence behind a wall; 0 without one."""
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return 0
+    return mtime if mtime <= time.time() else 0  # a clock that went back
+
+
+def clear_wall(path, why, read_at=None):
+    if read_at is not None and wall_time(path) > read_at:
+        return  # set after this reading began, so the reading cannot refute it
     if os.path.exists(path):
         try:
             os.remove(path)
@@ -111,19 +174,33 @@ def clear_wall(path, why):
             pass
 
 
-def apply_basket(slot, quota, wall_path, label):
+def apply_basket(slot, quota, wall_path, label, read_at):
     """Wall while any window of this basket is spent; clear once it refills."""
-    spent = [(pct, reset) for (pct, reset) in quota.values() if pct <= THRESHOLD_PCT and reset]
     lowest = min(p for p, _ in quota.values())
-    if spent:
-        until = int(min(r for _, r in spent)) + 120
-        write_wall(wall_path, until, f"slot{slot} {label} walled until "
-                                     f"{datetime.fromtimestamp(until, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}")
-        log(f"slot{slot}: {label} WALLED until "
-            f"{datetime.fromtimestamp(until, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} "
-            f"(remaining {lowest:.0f}%)")
-    else:
-        clear_wall(wall_path, f"slot{slot}: {label} healthy ({lowest:.0f}% left); wall cleared")
+    resets = [reset for pct, reset in quota.values() if pct <= THRESHOLD_PCT]
+    with state_lock():
+        if not resets:
+            clear_wall(wall_path, f"slot{slot}: {label} healthy ({lowest:.0f}% left); wall cleared", read_at)
+            return
+        now = time.time()
+        old = live_wall(wall_path)
+        # The account is usable again only when the last spent window refills.
+        known = [int(r) + RESET_MARGIN for r in resets if r and r + RESET_MARGIN > now]
+        until, guess = max(known, default=0), False
+        if len(known) == len(resets):
+            newer_wall = old and wall_time(wall_path) > read_at
+            write = not newer_wall or old[1] or until > old[0]
+        elif old:
+            write = until > old[0]
+        else:
+            until, guess, write = max(until, int(now) + FALLBACK_WALL), True, True
+        if not write:
+            log(f"slot{slot}: {label} spent; wall until {iso(old[0])} kept")
+            return
+        write_wall(wall_path, until,
+                   f"slot{slot} {label} walled until {iso(until)}" + (f" {GUESS_NOTE}" if guess else ""),
+                   max(read_at, wall_time(wall_path)))
+        log(f"slot{slot}: {label} WALLED until {iso(until)} (remaining {lowest:.0f}%)")
 
 
 def weekly_remaining(quota):
@@ -134,15 +211,13 @@ def weekly_remaining(quota):
     return None
 
 
-def update_daily_pace(slot, weekly_pct, daily):
+def update_daily_pace(slot, weekly_pct, daily, read_at):
     """Spend at most DAILY_BUDGET_PCT of the weekly quota per UTC day.
 
     Without this a fresh weekly bucket is burned in a day and the account is dark
     for the rest of the week. The wall is soft: the wrapper bypasses it when no
-    other slot is free.
+    other slot is free. Call it under the lock; returns True when `daily` changed.
     """
-    if DAILY_BUDGET_PCT <= 0:
-        return False
     now = datetime.now(timezone.utc)
     day = now.date().isoformat()
     key = f"slot{slot}"
@@ -156,19 +231,24 @@ def update_daily_pace(slot, weekly_pct, daily):
             start = None
     if start is None:
         daily[key] = {"date": day, "weekly_start_pct": weekly_pct}
-        clear_wall(wall, f"slot{slot}: new UTC day ({weekly_pct:.0f}% weekly left); pace wall cleared")
+        clear_wall(wall, f"slot{slot}: new UTC day ({weekly_pct:.0f}% weekly left); pace wall cleared", read_at)
         return True
+    # The weekly quota refilled during the day: count from the refilled level.
+    refilled = weekly_pct > start
+    if refilled:
+        start = entry["weekly_start_pct"] = weekly_pct
     spent = start - weekly_pct
     if spent >= DAILY_BUDGET_PCT:
         midnight = datetime(now.year, now.month, now.day, tzinfo=timezone.utc) + timedelta(days=1)
         write_wall(wall, midnight.timestamp(),
                    f"slot{slot} pace-walled until {midnight.strftime('%Y-%m-%dT%H:%M:%SZ')} "
-                   f"(spent {spent:.0f} of {DAILY_BUDGET_PCT:g} points today)")
+                   f"(spent {spent:.0f} of {DAILY_BUDGET_PCT:g} points today)",
+                   max(read_at, wall_time(wall)))
         log(f"slot{slot}: PACE-WALLED until {midnight.strftime('%Y-%m-%dT%H:%M:%SZ')} "
             f"(spent {spent:.0f} of {DAILY_BUDGET_PCT:g} points today)")
     else:
-        clear_wall(wall, f"slot{slot}: spent {spent:.0f} of {DAILY_BUDGET_PCT:g} points today; pace wall cleared")
-    return False
+        clear_wall(wall, f"slot{slot}: spent {spent:.0f} of {DAILY_BUDGET_PCT:g} points today; pace wall cleared", read_at)
+    return refilled
 
 
 def load_json(path, default):
@@ -188,17 +268,209 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
+# --- quota errors reported by a call -------------------------------------------
+QUOTA_MARK = re.compile(r"RESOURCE_EXHAUSTED|(?<!disk )quota|rate[ _-]?limit|usage limit|\b429\b", re.I)
+ERROR_WORD = re.compile(r"error|exhausted|exceeded|reached|out of quota", re.I)
+RESET = re.compile(r"\bresets?((?:\s+(?:time|is|at|on|in|after|about|approximately))*)[\s:]+(?=\d)", re.I)
+UNIT_SECONDS = {"w": 604800, "d": 86400, "h": 3600, "m": 60, "s": 1}
+DURATION = re.compile(r"(\d+(?:\.\d+)?)\s*"
+                      r"(w(?:eeks?)?|d(?:ays?)?|h(?:ours?|rs?)?|m(?:in(?:ute)?s?)?|s(?:ec(?:ond)?s?)?)(?![a-z])"
+                      r"(?:\s*,)?\s*(?:and\s+)?", re.I)
+ISO_TIME = re.compile(r"(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d(?::\d\d)?)(?:\.\d+)?\s*(Z|UTC|GMT|[+-]\d\d:?\d\d)?", re.I)
+CLOCK = re.compile(r"\d{1,2}(?::\d\d(?::\d\d)?(?:\s*[ap]m)?|\s*[ap]m)\b(?:\s*(?:UTC|GMT|Z)\b)?", re.I)
+MAX_RESET = 366 * 86400
+
+
+def strings(value):
+    """Every text and number inside a JSON value."""
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in strings(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in strings(v)]
+    return [] if value is None or isinstance(value, bool) else [str(value)]
+
+
+def quota_error_object(obj):
+    """Text of an object whose own top-level "error" names a quota, else None."""
+    if not isinstance(obj, dict):
+        return None
+    error = "\n".join(strings(obj.get("error")))
+    if not QUOTA_MARK.search(error):
+        return None
+    rest = {k: v for k, v in obj.items() if k not in ("error", "response")}
+    return "\n".join([error] + strings(rest))
+
+
+def quota_error(rc, out, err):
+    """Return the text of a quota error that agy itself reported, else None.
+
+    The model's answer may discuss or quote such an error, so an exit code of 0
+    counts only when the whole output is the error object and has no answer.
+    """
+    if rc == 0:
+        try:
+            obj = json.loads(out + err)
+        except ValueError:
+            return None
+        return None if isinstance(obj, dict) and obj.get("response") else quota_error_object(obj)
+
+    decoder = json.JSONDecoder()
+    for text, start in ((err, r"\{"), (out, r"^[ \t]*\{")):
+        pos = 0
+        pattern = re.compile(start, re.M)
+        while True:
+            m = pattern.search(text, pos)
+            if not m:
+                break
+            try:
+                obj, pos = decoder.raw_decode(text, m.end() - 1)
+            except (ValueError, RecursionError):
+                pos = m.end()
+                continue
+            found = quota_error_object(obj)
+            if found:
+                return found + "\n" + err
+    # Plain text counts on stderr only: stdout holds the answer.
+    for line in err.splitlines():
+        if QUOTA_MARK.search(line) and ERROR_WORD.search(line) and not line.lstrip().startswith("{"):
+            return line + "\n" + err
+    return None
+
+
+def absolute_time(text):
+    """Epoch of an absolute time, by GNU date or, without it, for plain clock times."""
+    try:
+        r = subprocess.run(["date", "-d", text, "+%s"], capture_output=True, text=True, timeout=10)
+        if r.returncode == 0:
+            return int(r.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    clock = re.sub(r"\s*(UTC|GMT|Z)$", "", text, flags=re.I)
+    zone = timezone.utc if clock != text else None
+    for fmt in ("%H:%M", "%H:%M:%S", "%I%p", "%I:%M%p", "%I:%M:%S%p"):
+        try:
+            t = datetime.strptime(clock.replace(" ", ""), fmt)
+        except ValueError:
+            continue
+        return int(datetime.now(zone).replace(hour=t.hour, minute=t.minute, second=t.second,
+                                              microsecond=0).timestamp())
+    return None
+
+
+def reset_at(rest, relative, now):
+    """Epoch named at the start of `rest`, or None."""
+    total, pos = 0.0, 0
+    while True:
+        m = DURATION.match(rest, pos)
+        if not m:
+            break
+        total += float(m.group(1)) * UNIT_SECONDS[m.group(2)[0].lower()]
+        pos = m.end()
+    if total:
+        return now + total
+    if relative:
+        return None
+    m = ISO_TIME.match(rest)
+    if m:
+        zone = (m.group(3) or "").upper()
+        zone = "+00:00" if zone in ("Z", "UTC", "GMT") else zone
+        if len(zone) == 5:
+            zone = f"{zone[:3]}:{zone[3:]}"
+        return parse_iso(f"{m.group(1)}T{m.group(2)}{zone}")
+    rest = re.sub(r"\b([ap])\.m\b\.?", r"\1m", re.sub(r"(?<=\d)([ap])\.m\b\.?", r"\1m", rest, flags=re.I), flags=re.I)
+    text = re.match(r"[^.,|)\"'{}\\\n]{1,25}", rest).group().replace("(", " ").strip()
+    # `date` takes a bare number for an hour and a single letter for a military zone.
+    if text.isdigit() or re.search(r"(?<![a-z])[a-y](?![a-z])", text, re.I):
+        text = ""
+    clock = CLOCK.match(rest)
+    t = absolute_time(text) if text else None
+    if t is None and clock and not re.match(r"\s*(?:\(|[A-Z]{2,5}\b)", rest[clock.end():]):
+        text = clock.group()
+        t = absolute_time(text)
+    if t is not None and t <= now and CLOCK.fullmatch(text):
+        t += 86400  # a time of day that has passed means tomorrow
+    return t
+
+
+def parse_reset(text):
+    now = time.time()
+    for m in RESET.finditer(text):
+        relative = bool({"in", "after"} & set(m.group(1).lower().split()))
+        t = reset_at(text[m.end():m.end() + 80], relative, now)
+        if t is not None and now < t <= now + MAX_RESET:
+            return int(t)
+    return None
+
+
+def read_tail(path, limit=20000):
+    with open(path, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(max(0, size - limit))
+        return f.read().decode("utf-8", "replace")
+
+
+def record_wall(slot, bucket, rc, out_path, err_path):
+    """Wall a slot whose call failed on quota; print "<until> <was already walled>"."""
+    ended_at = time.time()
+    text = quota_error(int(rc), read_tail(out_path), read_tail(err_path))
+    if text is None:
+        return 0
+    reset = parse_reset(text)
+    guess = reset is None
+    until = int(ended_at) + FALLBACK_WALL if guess else reset + RESET_MARGIN
+    path = os.path.join(STATE, f"wall-cg-{slot}" if bucket == "cg" else f"wall-{slot}")
+    with state_lock():
+        old = live_wall(path)
+        # A guess never replaces a standing wall, and no wall gets shorter here
+        # unless its own end was a guess.
+        if old and (guess or (not old[1] and old[0] >= until)):
+            until, guess = old
+        write_wall(path, until, f"slot{slot} walled until {iso(until)}" + (f" {GUESS_NOTE}" if guess else ""),
+                   ended_at)
+    print(until, 1 if old else 0)
+    return 0
+
+
+def probe_slot(d, snapshot):
+    n = d[len("slot"):]
+    if DAILY_BUDGET_PCT <= 0:
+        with state_lock():
+            clear_wall(os.path.join(STATE, f"wall-pace-{n}"), f"slot{n}: pacing is off; pace wall cleared")
+    read_at = time.time()
+    gemini, cg = read_quota(os.path.join(SLOTS, d))
+    if not gemini and not cg:
+        log(f"slot{n}: quota unreadable; state left unchanged")
+        return
+    snapshot[d] = {
+        "gemini": {w: {"remaining_pct": p, "reset": r} for w, (p, r) in gemini.items()},
+        "claude_gpt": {w: {"remaining_pct": p, "reset": r} for w, (p, r) in cg.items()},
+    }
+    if gemini:
+        apply_basket(n, gemini, os.path.join(STATE, f"wall-{n}"), "Gemini", read_at)
+    if cg:
+        apply_basket(n, cg, os.path.join(STATE, f"wall-cg-{n}"), "Claude/GPT", read_at)
+    weekly = weekly_remaining(gemini)
+    if weekly is not None and DAILY_BUDGET_PCT > 0:
+        with state_lock():
+            daily = load_json(DAILY_STATE, {})
+            if update_daily_pace(n, weekly, daily, read_at):
+                save_json(DAILY_STATE, daily)
+    left = [f"{name} {min(p for p, _ in q.values()):.0f}% left"
+            for name, q in (("gemini", gemini), ("claude/gpt", cg)) if q]
+    log(f"slot{n}: " + ", ".join(left))
+
+
 def main():
+    os.makedirs(STATE, exist_ok=True)
+    if sys.argv[1:2] == ["--record-wall"]:
+        return record_wall(*sys.argv[2:])
     if not AGY:
         print("agyswap-probe: real agy binary not found - set AGYSWAP_AGY", file=sys.stderr)
         return 2
-    os.makedirs(STATE, exist_ok=True)
     if not os.path.isdir(SLOTS):
         print(f"agyswap-probe: no slots directory {SLOTS}", file=sys.stderr)
         return 2
 
-    daily = load_json(DAILY_STATE, {})
-    dirty = False
     snapshot = {}
     slots = sorted((d for d in os.listdir(SLOTS)
                     if d.startswith("slot") and os.path.exists(os.path.join(SLOTS, d, AUTH_REL))),
@@ -208,27 +480,11 @@ def main():
         return 1
 
     for d in slots:
-        n = d[len("slot"):]
-        gemini, cg = read_quota(os.path.join(SLOTS, d))
-        if not gemini:
-            log(f"slot{n}: quota unreadable; state left unchanged")
-            continue
-        snapshot[d] = {
-            "gemini": {w: {"remaining_pct": p, "reset": r} for w, (p, r) in gemini.items()},
-            "claude_gpt": {w: {"remaining_pct": p, "reset": r} for w, (p, r) in (cg or {}).items()},
-        }
-        apply_basket(n, gemini, os.path.join(STATE, f"wall-{n}"), "Gemini")
-        if cg:
-            apply_basket(n, cg, os.path.join(STATE, f"wall-cg-{n}"), "Claude/GPT")
-        weekly = weekly_remaining(gemini)
-        if weekly is not None:
-            dirty = update_daily_pace(n, weekly, daily) or dirty
-        low = min(p for p, _ in gemini.values())
-        log(f"slot{n}: gemini {low:.0f}% left"
-            + (f", claude/gpt {min(p for p, _ in cg.values()):.0f}% left" if cg else ""))
+        try:
+            probe_slot(d, snapshot)
+        except Exception as e:  # one bad account must not stop the others
+            log(f"{d}: probe failed: {type(e).__name__}: {e}")
 
-    if dirty:
-        save_json(DAILY_STATE, daily)
     snapshot["_probed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     save_json(QUOTA_CACHE, snapshot)
     if "--json" in sys.argv:
