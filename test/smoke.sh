@@ -67,6 +67,10 @@ echo "9. list and which run clean"
 "$AGY" list >/dev/null && ok "agyswap list" || bad "agyswap list failed"
 "$AGY" which >/dev/null && ok "agyswap which" || bad "agyswap which failed"
 
+echo "10. no compiled Python file is tracked"
+tracked=$(git ls-files -- '*.py[co]' 2>&1)
+check "git tracks no .pyc or .pyo file" "$tracked" ""
+
 rm -rf "$AGYSWAP_DIR"
 echo
 if [ "$fails" = 0 ]; then echo "all checks passed"; else echo "$fails check(s) failed"; fi
